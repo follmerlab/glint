@@ -57,7 +57,7 @@ poff, gfac, maskf = gj.jungfrau_planes(peds, gain, offs, mask, inds)
 check("poff = peds + offs (float32)", poff.dtype == np.float32 and np.array_equal(poff, peds + offs))
 check("gfac = 1/gain, 0 where gain == 0", gfac.dtype == np.float32 and gfac[:, 0, 3, 4].max() == 0.0
       and np.allclose(gfac[gain != 0], 1.0 / gain[gain != 0], rtol=1e-6))
-check("mask -> float32 copy of psana's uint8", maskf.dtype == np.float32 and np.array_equal(maskf, mask))
+check("mask -> uint8 copy of psana's uint8", maskf.dtype == np.uint8 and np.array_equal(maskf, mask))
 p1, g1, m1 = gj.jungfrau_planes(peds, None, None, None, inds)
 check("gain None -> gfac 1, offset None -> poff = peds, mask None -> ones",
       np.all(g1 == 1) and np.array_equal(p1, peds) and np.all(m1 == 1))
@@ -120,7 +120,7 @@ if HAVE_GPU:
     rng = np.random.RandomState(1)
     shape = (3, 32, 512, 1024)
     P = rng.uniform(2000, 4000, shape).astype(np.float32); G = rng.uniform(0.02, 0.05, shape).astype(np.float32)
-    M = np.ones(shape[1:], np.float32)
+    M = np.ones(shape[1:], np.uint8)
     big = gj.JungfrauGpuCalibrator(planes=(P, G, M))
     R = (rng.randint(0, 1 << 14, shape[1:]) | (rng.choice(4, shape[1:], p=[.8, .1, .02, .08]) << 14)).astype(np.uint16)
     big(R); cp.cuda.Device().synchronize()

@@ -62,6 +62,9 @@ def make_frame(nseg, H, W, rng, ped=2000.0, sig=20.0):
         s, f = rng.randint(8, H - 8), rng.randint(8, W - 8)             # masked hot pixel beside a peak
         add_blob(frame, p, s, f, 40 * sig); frame[p, s + 1, f] = 1e6; good[p, s + 1, f] = False
         good[p, rng.randint(0, H), :] = False                          # a dead row
+    for p in range(nseg):                                          # two equal bright pixels one row apart (centroid near a half-integer)
+        s, f = rng.randint(8, H - 8), rng.randint(8, W - 8)
+        frame[p, s:s + 2, f] = 5000.0; frame[p, s - 1, f] = frame[p, s + 2, f] = ped
     for p in range(nseg - 1):                                      # mirror pair across the stack seam
         f = rng.randint(8, W - 8)
         add_blob(frame, p, H - 2, f, 50 * sig); add_blob(frame, p + 1, 1, f, 50 * sig)
@@ -83,10 +86,10 @@ def compare(name, A, B):
         check(name + ": peak count", False, f"panel {len(A)} vs stacked {len(B)}"); return
     seg_ok = np.array_equal(A[:, 0], B[:, 0])
     pos_ok = np.array_equal(np.rint(A[:, 1:]), np.rint(B[:, 1:]))
-    fs_bit = np.array_equal(A[:, 2], B[:, 2])
+    fs_bit = np.array_equal(A[:, 2], B[:, 2]); ss_bit = np.array_equal(A[:, 1], B[:, 1])
     dss = np.abs(A[:, 1] - B[:, 1]).max() if len(A) else 0.0
-    check(f"{name}: {len(A)} peaks, same panels, same integer (ss, fs), fs bit-identical, max|dss| {dss:.1e}",
-          seg_ok and pos_ok and fs_bit and dss < 1e-8, f"seg {seg_ok} pos {pos_ok} fs {fs_bit} dss {dss}")
+    check(f"{name}: {len(A)} peaks, same panels, (ss, fs) bit-identical (max|dss| {dss:.1e})",
+          seg_ok and pos_ok and fs_bit and ss_bit, f"seg {seg_ok} pos {pos_ok} fs {fs_bit} ss {ss_bit} dss {dss}")
 
 
 rng = np.random.RandomState(0)
@@ -137,6 +140,28 @@ for k in range(1, 6):
     fr, _ = make_frame(NSEG, H, W, np.random.RandomState(k))
     fr[~good] = 1e6 * (k % 2)                                   # masked pixels hot or zero: must not matter
     compare(f"random frame {k}", found(panel, fr), found(st, fr))
+
+# CCL label capacity: a frame with > 65,536 components in total but < 65,536 per panel. Each component is a
+# 3-pixel vertical blob (min_pix=3 accepts it; the middle pixel is the local max) on an 8-row x 5-column grid, so no
+# blob sits on another's ring (Chebyshev radius 4). The per-panel finders have 65,536 labels EACH; the stacked finder
+# must not lose or scramble peaks here.
+NSEG_J, HJ, WJ = 32, 96, 1024                                  # 32 panels x 12 x 204 blobs = 78,336 components
+junk = (2000.0 + 20.0 * rng.standard_normal((NSEG_J, HJ, WJ))).astype(np.float32)
+jg = np.ones((NSEG_J, HJ, WJ), bool)
+rows = np.arange(3, HJ - 6, 8); cols = np.arange(3, WJ - 3, 5)
+for p in range(NSEG_J):
+    for dr, amp in ((0, 400.0), (1, 600.0), (2, 400.0)):
+        junk[p, rows[:, None] + dr, cols[None, :]] += amp
+pj = xtc_core._PanelFinders([PeakFinderV4(cp.asarray(jg[p]), dtype=cp.float32, **KW) for p in range(NSEG_J)])
+sj = xtc_core._StackedFinderV4(PeakFinderV4, jg, **KW)
+Aj = found(pj, junk); Bj = found(sj, junk); Bj2 = found(sj, junk)
+check(f"junk frame: > 65,536 peaks over the panels ({len(Aj)} by the per-panel finders)", len(Aj) > 65536)
+compare("junk frame (label capacity nseg*65536)", Aj, Bj)
+check("junk frame: stacked result repeats bit-identically, no overflow", np.array_equal(Bj, Bj2) and sj.ccl_overflow() == 0)
+small = xtc_core._StackedFinderV4(PeakFinderV4, jg, **KW); small.finder._ccl_C = 65536
+Bs = found(small, junk)
+check(f"the same frame at a 65,536-label capacity flags an overflow and loses peaks ({len(Bs)} of {len(Aj)})",
+      small.ccl_overflow() == 1 and len(Bs) < len(Aj))
 
 # prep_geometry wiring
 Xf = np.tile(np.arange(W, dtype=float) * 75.0, (NSEG, H, 1)); Yf = np.tile((np.arange(H, dtype=float) * 75.0)[:, None], (NSEG, 1, W))

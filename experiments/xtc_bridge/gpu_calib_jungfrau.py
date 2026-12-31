@@ -61,7 +61,7 @@ FROZEN = 2         # bit pattern 10: in no gain range -> pedestal 0, factor 1 (p
 
 _SRC = r"""
 extern "C" __global__ void jf_calib(const unsigned short* __restrict__ raw, const float* __restrict__ poff,
-    const float* __restrict__ gfac, const float* __restrict__ mask, float* __restrict__ out,
+    const float* __restrict__ gfac, const unsigned char* __restrict__ mask, float* __restrict__ out,
     const long long n, const int HW, const int pitchW)
 {
   long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
@@ -72,7 +72,7 @@ extern "C" __global__ void jf_calib(const unsigned short* __restrict__ raw, cons
   if (g != 2) { int k = (g == 3) ? 2 : g; p = poff[(long long)k * n + i]; f = gfac[(long long)k * n + i]; }
   a = __fsub_rn(a, p);                              // arrf -= pedoff
   a = __fmul_rn(a, f);                              // arrf *= factor
-  a = __fmul_rn(a, mask[i]);                        // arrf * mask   (uint8 -> float32 is exact)
+  a = __fmul_rn(a, (float)mask[i]);                 // arrf * mask   (uint8 -> float32 is exact)
   int seg = (int)(i / HW); int rem = (int)(i - (long long)seg * HW);
   out[(long long)seg * pitchW + rem] = a;           // dense when pitchW == HW, padded otherwise
 }
@@ -96,7 +96,7 @@ def jungfrau_planes(peds, gain, offs, mask, inds):
 
     peds (3, nseg_c, H, W) float32; gain / offs the same shape or None; mask (nseg_m, H, W) or None;
     inds: the constants index of each raw panel (det.raw._sorted_segment_inds). Returns
-    poff, gfac (3, nseg, H, W) float32 and mask (nseg, H, W) float32 (ones where psana has None), with
+    poff, gfac (3, nseg, H, W) float32 and mask (nseg, H, W) uint8 (ones where psana has None), with
     plane iraw = constants[inds[iraw]] exactly as calib_jungfrau's panel loop selects them -- including
     its `mask[i] if i < mask.shape[0] else mask[0]` fallback."""
     peds = np.asarray(peds)
@@ -114,11 +114,13 @@ def jungfrau_planes(peds, gain, offs, mask, inds):
     gfac = np.ascontiguousarray(gfac[:, inds])
     nseg, H, W = poff.shape[1:]
     if mask is None:
-        maskf = np.ones((nseg, H, W), np.float32)
+        maskf = np.ones((nseg, H, W), np.uint8)
     else:
         mask = np.asarray(mask)
-        maskf = np.ascontiguousarray(np.stack([mask[i] if i < mask.shape[0] else mask[0] for i in inds])
-                                     .astype(np.float32))
+        if mask.dtype != np.uint8 or not np.isin(np.unique(mask), (0, 1)).all():
+            raise NotImplementedError(f"det.raw._mask() is {mask.dtype} with values other than 0/1; the kernel "
+                                      "multiplies by a uint8 0/1 mask as psana's default mask is")
+        maskf = np.ascontiguousarray(np.stack([mask[i] if i < mask.shape[0] else mask[0] for i in inds]))
     return poff, gfac, maskf
 
 
@@ -161,7 +163,7 @@ class JungfrauGpuCalibrator:
         n = self.nseg * self.H * self.W
         self._poff = cp.asarray(poff, cp.float32)
         self._gfac = cp.asarray(gfac, cp.float32)
-        self._mask = cp.asarray(maskf, cp.float32)
+        self._mask = cp.asarray(maskf, cp.uint8)
         if out is None:
             out = cp.zeros((self.nseg * self.H, self.W), cp.float32)
         if out.dtype != cp.float32 or out.ndim != 2 or out.shape[1] != self.W or out.shape[0] % self.nseg \
@@ -242,4 +244,4 @@ def calib_reference(raw, poff, gfac, maskf):
     arrf = np.array(raw & MSK, dtype=np.float32)
     arrf -= pedoff
     arrf *= factor
-    return arrf * maskf
+    return arrf * maskf                       # float32 * uint8 -> float32, as in psana

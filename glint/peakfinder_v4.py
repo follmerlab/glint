@@ -164,21 +164,31 @@ def _reduce_kernel():
     `var` are float32, hence exact in float64, and idx/W is a small integer, so every accumuland is
     exact and each label's sum needs ~24 + log2(max npix) + the intensity dynamic range in bits, well
     inside float64's 53. Order-independence follows from exactness. It would stop holding for a peak
-    whose partial sums span more than ~2^29 in magnitude, which max_pix=200 makes unreachable here."""
+    whose partial sums span more than ~2^29 in magnitude, which max_pix=200 makes unreachable here.
+
+    `rowmod` > 0 (PeakFinderV4(row_period=...)): the row entering the centroid is `(idx / W) % rowmod` and
+    the component's `(idx / W) / rowmod` goes to `pan` -- for an image that is a stack of panels of
+    `rowmod` rows, the centroid row is then the PANEL-LOCAL one, bit for bit what a finder run on that
+    panel alone computes. Summing `iv * absolute_row` instead and subtracting the panel offset after the
+    division is not exact: with rows in the tens of thousands a peak whose pixels span a >~64x intensity
+    range exceeds the 53 bits, and a centroid that sits exactly on a half-integer (two equal pixels) then
+    rounds to either neighbour. rowmod = 0 leaves the kernel as it was."""
     global _REDUCE
     if _REDUCE is None:
         import cupy
         _REDUCE = cupy.RawKernel(r"""
         extern "C" __global__ void pfv4_reduce(const int* lab, const float* sub, const float* var,
-            const unsigned char* seed, int H, int W,
-            double* mass, double* sumvar, double* cyn, double* cxn, int* npix, unsigned char* hasseed){
+            const unsigned char* seed, int H, int W, int rowmod,
+            double* mass, double* sumvar, double* cyn, double* cxn, int* npix, unsigned char* hasseed, int* pan){
           int idx = blockIdx.x*blockDim.x + threadIdx.x; if(idx >= H*W) return;
           int L = lab[idx]; if(L == 0) return;        // the ~99% leave here, having read 4 bytes
           int rr = L - 1;
           double iv = (double)sub[idx];
+          int row = idx / W;
+          if(rowmod > 0){ int p = row / rowmod; row -= p * rowmod; atomicMax(&pan[rr], p); }   // panel-local row
           atomicAdd(&mass[rr], iv);
           atomicAdd(&sumvar[rr], (double)var[idx]);
-          atomicAdd(&cyn[rr], iv * (double)(idx / W));
+          atomicAdd(&cyn[rr], iv * (double)row);
           atomicAdd(&cxn[rr], iv * (double)(idx % W));
           atomicAdd(&npix[rr], 1);
           if(seed[idx]) hasseed[rr] = 1;              // racing writers all store the same 1
@@ -271,11 +281,18 @@ class PeakFinderV4:
                                        to the raw pixel (identical where the background is ~0). Default 0: off.
       sig_floor         [-]            floor on the local sigma inside the SNR only (I-bg)/max(sigma, sig_floor), so
                                        a zero-clamped background cannot inflate the SNR. Default 0: off.
+      row_period        [-]            the image is a vertical stack of panels of this many rows (incl. any masked
+                                       gap rows): find() then returns `y` as the PANEL-LOCAL centroid row and adds
+                                       `panel` = row // row_period, bit-identical to a finder run on that panel
+                                       alone (see _reduce_kernel). Default None: `y` is the image row.
+      ccl_capacity      [-]            labels available to the sync-free GPU CCL (GLINT_PF_CCL=1); components past
+                                       it are dropped and flagged. Default 65536; a stacked multi-panel finder
+                                       should pass nseg * 65536.
     """
 
     def __init__(self, mask=None, *, shape=None, window_radius=4, thr_low=5.0, thr_high=8.0, son_min=8.0,
                  min_sig=0.0, local_max_radius=1, min_pix=1, max_pix=200, dtype=None,
-                 abs_thr=0.0, sig_floor=0.0):
+                 abs_thr=0.0, sig_floor=0.0, row_period=None, ccl_capacity=65536):
         if mask is not None:
             xp = _xp(mask); good = mask.astype(bool)
         elif shape is not None:
@@ -291,10 +308,17 @@ class PeakFinderV4:
                       local_max_radius=int(local_max_radius), min_pix=min_pix, max_pix=max_pix,
                       abs_thr=float(abs_thr), sig_floor=float(sig_floor))
         self._fused_gpu = False
+        self._rowmod = int(row_period) if row_period else 0
+        if self._rowmod < 0 or (self._rowmod and self.H % self._rowmod):
+            raise ValueError(f"row_period={row_period} must divide the image height {self.H}")
         # Stage-1 sync-free CCL: env selects the default path; find(..., _force_ccl=) overrides per call
         # (mandatory for single-process A/B on the SAME finder + frame). C = fixed reduce capacity.
         self._use_ccl = os.environ.get("GLINT_PF_CCL") == "1"
-        self._ccl_C = 65536
+        # Label capacity of the sync-free CCL. A component past it is DROPPED, in atomic (nondeterministic)
+        # order, and only the sticky overflow flag tells. 65,536 is plenty for one panel; a finder over a
+        # stack of N panels needs N times that to behave as N per-panel finders would (measured: a junk
+        # Jungfrau frame with 2,264 peaks lost two thirds of them, differently on every call, at 65,536).
+        self._ccl_C = int(ccl_capacity)
         if xp is not np and self.dt == xp.float32:
             npix = self.H * self.W
             self._pfv4 = _pfv4_kernel(); self._blk = 256; self._grid = (npix + 255) // 256
@@ -377,7 +401,7 @@ class PeakFinderV4:
 
     def find(self, image, _force_ccl=None):
         xp = self._xp; ndi = self._ndi; H, W = self.H, self.W; p = self.p
-        I = image.astype(self.dt)
+        I = image.astype(self.dt, copy=False)              # no 4-byte-per-pixel copy when already the dtype
         snr, sub, var, grow, seed = self._stats(I)
         use_ccl = self._use_ccl if _force_ccl is None else _force_ccl
         if self._fused_gpu and use_ccl:
@@ -395,18 +419,21 @@ class PeakFinderV4:
             self._ccl_write((self._grid,), (self._blk,), (grow_flat, par, lab, np.int32(N)))
             mass = xp.zeros(C, xp.float64); sumvar = xp.zeros(C, xp.float64)
             cyn = xp.zeros(C, xp.float64);  cxn = xp.zeros(C, xp.float64)
-            npix_i = xp.zeros(C, xp.int32); hs = xp.zeros(C, xp.uint8)
+            npix_i = xp.zeros(C, xp.int32); hs = xp.zeros(C, xp.uint8); pan = xp.zeros(C, xp.int32)
             self._reduce((self._grid,), (self._blk,),
                          (lab, sub.ravel(), var.ravel(), seed.ravel(), np.int32(H), np.int32(W),
-                          mass, sumvar, cyn, cxn, npix_i, hs))            # lab already int32 -> no cast/copy
+                          np.int32(self._rowmod), mass, sumvar, cyn, cxn, npix_i, hs, pan))   # lab already int32
             npix = npix_i.astype(xp.float64)
             cm = xp.clip(mass, 1e-12, None)
             cy, cx = cyn / cm, cxn / cm
             has_seed = hs
             son = mass / xp.sqrt(xp.clip(sumvar, 1e-12, None))
             sel = (has_seed > 0) & (npix >= p["min_pix"]) & (npix <= p["max_pix"]) & (son > p["son_min"])
-            return {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
-                    "npix": npix[sel].astype(xp.int64)}
+            out = {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
+                   "npix": npix[sel].astype(xp.int64)}
+            if self._rowmod:
+                out["panel"] = pan[sel]
+            return out
         lbl, n = ndi.label(grow)                                    # connected regions above the LOW threshold
         if n == 0:
             z = xp.zeros(0)
@@ -415,11 +442,11 @@ class PeakFinderV4:
         if self._fused_gpu:
             mass = xp.zeros(n, xp.float64); sumvar = xp.zeros(n, xp.float64)
             cyn = xp.zeros(n, xp.float64);  cxn = xp.zeros(n, xp.float64)
-            npix_i = xp.zeros(n, xp.int32); hs = xp.zeros(n, xp.uint8)
+            npix_i = xp.zeros(n, xp.int32); hs = xp.zeros(n, xp.uint8); pan = xp.zeros(n, xp.int32)
             self._reduce((self._grid,), (self._blk,),
                          (xp.ascontiguousarray(lbl.ravel(), dtype=xp.int32),
                           sub.ravel(), var.ravel(), seed.ravel(), np.int32(H), np.int32(W),
-                          mass, sumvar, cyn, cxn, npix_i, hs))
+                          np.int32(self._rowmod), mass, sumvar, cyn, cxn, npix_i, hs, pan))
             npix = npix_i.astype(xp.float64)
             cm = xp.clip(mass, 1e-12, None)
             cy, cx = cyn / cm, cxn / cm
@@ -431,13 +458,20 @@ class PeakFinderV4:
             sumvar = xp.bincount(rows, weights=var.ravel()[pix], minlength=n)
             npix = xp.bincount(rows, minlength=n).astype(xp.float64)
             cm = xp.clip(mass, 1e-12, None)
-            cy = xp.bincount(rows, weights=iv * self.yy.ravel()[pix], minlength=n) / cm
+            yy = self.yy.ravel()[pix]
+            if self._rowmod:                                         # panel-local rows, see _reduce_kernel
+                pan = _scatter_max(xp, rows, yy // self._rowmod, n).astype(xp.int32)
+                yy = yy % self._rowmod
+            cy = xp.bincount(rows, weights=iv * yy, minlength=n) / cm
             cx = xp.bincount(rows, weights=iv * self.xx.ravel()[pix], minlength=n) / cm
             has_seed = _scatter_max(xp, rows, seed.ravel()[pix].astype(xp.float64), n)  # HIGH-thresh hysteresis
         son = mass / xp.sqrt(xp.clip(sumvar, 1e-12, None))          # integrated peak SNR
         sel = (has_seed > 0) & (npix >= p["min_pix"]) & (npix <= p["max_pix"]) & (son > p["son_min"])
-        return {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
-                "npix": npix[sel].astype(xp.int64)}
+        out = {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
+               "npix": npix[sel].astype(xp.int64)}
+        if self._rowmod:
+            out["panel"] = pan[sel]
+        return out
 
     def find_stream(self, frames):
         """Batch of host frames with the H2D transfer hidden behind compute (pinned + double-buffer)."""

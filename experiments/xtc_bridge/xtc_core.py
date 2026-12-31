@@ -196,13 +196,13 @@ class _StackedFinderV4:
     lmr) rows keeps every tap inside its own panel's rows or the gap. With r = 4 that is 4 rows; the
     default is 2r + 1 = 9 for headroom at the cost of nseg * 5 extra rows of buffer (1 % at 512 rows).
 
-    The ONE place the stacked result is not the per-panel result to the last bit is the centroid row:
-    the reduce kernel sums intensity * absolute_row in float64, and with rows up to ~16,700 instead of
-    ~500 the partial sums of a peak whose pixels span a >64x intensity range are no longer exact, so
-    ss = y - seg*pitch can differ from the per-panel centroid at the ~1e-12 level. frame_q rounds ss to
-    the nearest pixel, which this moves only for a centroid within ~1e-12 of a half-integer. Integer
-    peak positions, counts and intensities were identical on 12,000 real frames (see
-    docs/jungfrau_gpu_calib.md); fs is unaffected (idx % W is the same number in both layouts).
+    The centroid row needs one more step to be exact: summing intensity * ABSOLUTE row in float64 and
+    subtracting the panel offset afterwards is not bit-exact (rows up to ~16,700 instead of ~500 cost the
+    sums 5 bits of headroom; a peak spanning a >~64x intensity range loses exactness, and a centroid that
+    sits exactly on a half-integer -- two equal pixels -- then rounds to either neighbour; seen on 2 of
+    2,000 real frames as a +-1 band count). So the finder is built with row_period=pitch and its reduce
+    kernel accumulates the PANEL-LOCAL row and reports the panel (peakfinder_v4._reduce_kernel); every
+    returned quantity is then the per-panel finder's to the last bit.
 
     Layout:  rows [p*pitch, p*pitch+H) = panel p,  rows [p*pitch+H, (p+1)*pitch) = gap, good=False, 0.0
              pitch = H + gap;   panel of a stacked row y is y // pitch, its panel row y - panel*pitch.
@@ -227,7 +227,14 @@ class _StackedFinderV4:
         gs = np.zeros((nseg * pitch, W), bool)
         for p in range(nseg):
             gs[p * pitch:p * pitch + H] = good[p]
-        self.finder = PeakFinderV4(cp.asarray(gs), dtype=cp.float32, **kw)
+        # row_period=pitch: the reduce kernel accumulates PANEL-LOCAL rows and reports the panel, so the
+        # centroid row is the per-panel finder's to the last bit (see peakfinder_v4._reduce_kernel).
+        # ccl_capacity: the sync-free CCL drops components past its label capacity, in atomic order. The
+        # per-panel arrangement had 65,536 labels PER PANEL; one finder over nseg panels needs nseg times
+        # that or a junk frame with thousands of components loses peaks nondeterministically (seen on 2 of
+        # 2,000 real frames: 1,475 and 2,264 peaks per panel-finder, 459 and 692 stacked, different each call).
+        self.finder = PeakFinderV4(cp.asarray(gs), dtype=cp.float32, row_period=pitch,
+                                   ccl_capacity=nseg * 65536, **kw)
         self.nseg, self.H, self.W, self.gap, self.pitch = nseg, H, W, gap, pitch
         self.buf = cp.zeros((nseg * pitch, W), cp.float32)
         self.frame = self.buf.reshape(nseg, pitch, W)[:, :H]
@@ -243,18 +250,15 @@ class _StackedFinderV4:
         if not self.is_own(frame):
             self.frame[...] = cp.asarray(frame, cp.float32)     # panel rows only; gaps stay 0 / masked
         pk = self.finder.find(self.buf)
-        x = cp.asnumpy(pk["x"]); y = cp.asnumpy(pk["y"])
+        x = cp.asnumpy(pk["x"]); ss = cp.asnumpy(pk["y"])     # y is already the panel-local row
         if not x.size:
             return None
-        seg = (y // self.pitch).astype(int)
-        ss = y - seg * self.pitch                   # < H: gap rows are masked, so never in a component
+        seg = cp.asnumpy(pk["panel"]).astype(int)
         return seg, ss, x
 
     def ccl_overflow(self):
-        """Number of frames (0/1 flag, sticky) on which the sync-free CCL ran out of its 65,536 labels;
-        read ONCE at the end of a run, as peakfinder_v4 intends. One finder for the whole detector shares
-        the capacity 32 per-panel finders had each; a hit has a few hundred components, so this is
-        a check, not an expectation."""
+        """Sticky 0/1 flag: did the sync-free CCL ever run out of labels (nseg * 65,536 here, the
+        per-panel finders' total)? Read ONCE at the end of a run, as peakfinder_v4 intends."""
         f = self.finder
         return int(f._ccl_overflow.get()[0]) if getattr(f, "_fused_gpu", False) else 0
 
