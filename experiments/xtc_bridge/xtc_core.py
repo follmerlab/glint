@@ -174,10 +174,95 @@ class _StackedFinder:
         return seg, ss, x
 
 
+class _StackedFinderV4:
+    """ONE PeakFinderV4 over every panel of the detector, panels stacked with `gap` masked rows between
+    them -- the per-panel result (_PanelFinders) in one set of kernel launches instead of nseg sets.
+
+    WHY. _PanelFinders is launch-bound, not compute-bound, on a 32-panel Jungfrau: 32 x (one H2D, the
+    stats kernel, 5 CCL kernels, the reduce, ~12 small cupy ops, two D2H syncs) is ~1000 launches and 64
+    syncs per frame, 66 ms measured on a 2080 Ti for kernels that touch 16.8 Mpix in well under 10 ms.
+    Stacked, the same kernels run once over (nseg*pitch, W) and the frame costs one sync and two D2H.
+
+    WHY IT IS IDENTICAL, not approximately so. Every neighbourhood operation in PeakFinderV4 is gated on
+    its `good` mask, and a gap row is `good == False` with value 0:
+      * ring background (Chebyshev radius r): a tap at a gap pixel adds g*v = 0 to s, sq and nn --
+        exactly what an out-of-bounds tap contributes in the per-panel kernel (`continue`), in the same
+        loop order, so mu/sigma are the same doubles;
+      * local max (radius lmr): a gap pixel is never a competitor (`good[j] > 0.5f` fails), like an
+        out-of-bounds one;
+      * `valid` needs `good[idx]`, so a gap pixel has grow = seed = 0 and can never join a component;
+        CCL merges right and down only, so panels can only touch through gap rows, which are background.
+    A pixel at a panel's first/last row reaches rows up to r (and lmr) beyond it, so any gap >= max(r,
+    lmr) rows keeps every tap inside its own panel's rows or the gap. With r = 4 that is 4 rows; the
+    default is 2r + 1 = 9 for headroom at the cost of nseg * 5 extra rows of buffer (1 % at 512 rows).
+
+    The ONE place the stacked result is not the per-panel result to the last bit is the centroid row:
+    the reduce kernel sums intensity * absolute_row in float64, and with rows up to ~16,700 instead of
+    ~500 the partial sums of a peak whose pixels span a >64x intensity range are no longer exact, so
+    ss = y - seg*pitch can differ from the per-panel centroid at the ~1e-12 level. frame_q rounds ss to
+    the nearest pixel, which this moves only for a centroid within ~1e-12 of a half-integer. Integer
+    peak positions, counts and intensities were identical on 12,000 real frames (see
+    docs/jungfrau_gpu_calib.md); fs is unaffected (idx % W is the same number in both layouts).
+
+    Layout:  rows [p*pitch, p*pitch+H) = panel p,  rows [p*pitch+H, (p+1)*pitch) = gap, good=False, 0.0
+             pitch = H + gap;   panel of a stacked row y is y // pitch, its panel row y - panel*pitch.
+
+    `buf` is the persistent (nseg*pitch, W) float32 device buffer; `frame` its dense (nseg, H, W) view.
+    A calibrator that writes into `buf` (gpu_calib_jungfrau.JungfrauGpuCalibrator(det.raw, out=buf))
+    produces `frame` directly and find_all skips the copy; any other (nseg, H, W) frame, host or device,
+    is copied into the panel rows. Gap rows are written once and never touched again.
+    """
+
+    def __init__(self, PeakFinderV4, good, gap=None, **kw):
+        import cupy as cp
+        good = np.asarray(good, bool)
+        nseg, H, W = good.shape
+        probe = PeakFinderV4(shape=(1, 1), **kw)         # the thresholds' r / local_max_radius
+        need = max(probe.r, probe.p["local_max_radius"])
+        gap = 2 * probe.r + 1 if gap is None else int(gap)
+        if gap < need:
+            raise ValueError(f"gap={gap} rows would let a ring/local-max tap reach the next panel: need "
+                             f">= max(window_radius={probe.r}, local_max_radius={probe.p['local_max_radius']})")
+        pitch = H + gap
+        gs = np.zeros((nseg * pitch, W), bool)
+        for p in range(nseg):
+            gs[p * pitch:p * pitch + H] = good[p]
+        self.finder = PeakFinderV4(cp.asarray(gs), dtype=cp.float32, **kw)
+        self.nseg, self.H, self.W, self.gap, self.pitch = nseg, H, W, gap, pitch
+        self.buf = cp.zeros((nseg * pitch, W), cp.float32)
+        self.frame = self.buf.reshape(nseg, pitch, W)[:, :H]
+        self._own = (self.frame.data.ptr, self.frame.shape, self.frame.strides)
+
+    def is_own(self, frame):
+        """True when `frame` is this finder's own dense view (already in the buffer)."""
+        return (type(frame).__module__.split(".")[0] == "cupy"
+                and (frame.data.ptr, frame.shape, frame.strides) == self._own)
+
+    def find_all(self, frame):
+        import cupy as cp
+        if not self.is_own(frame):
+            self.frame[...] = cp.asarray(frame, cp.float32)     # panel rows only; gaps stay 0 / masked
+        pk = self.finder.find(self.buf)
+        x = cp.asnumpy(pk["x"]); y = cp.asnumpy(pk["y"])
+        if not x.size:
+            return None
+        seg = (y // self.pitch).astype(int)
+        ss = y - seg * self.pitch                   # < H: gap rows are masked, so never in a component
+        return seg, ss, x
+
+    def ccl_overflow(self):
+        """Number of frames (0/1 flag, sticky) on which the sync-free CCL ran out of its 65,536 labels;
+        read ONCE at the end of a run, as peakfinder_v4 intends. One finder for the whole detector shares
+        the capacity 32 per-panel finders had each; a hit has a few hundred components, so this is
+        a check, not an expectation."""
+        f = self.finder
+        return int(f._ccl_overflow.get()[0]) if getattr(f, "_fused_gpu", False) else 0
+
+
 def prep_geometry(Xf, Yf, Zf, shape, good, zdist, *, min_pix=PF_MIN_PIX, son_min=PF_SON_MIN,
                   thr_high=PF_THR_HIGH, thr_low=PF_THR_LOW, pf8_min_snr=PF8_MIN_SNR,
                   pf8_thr_adu=PF8_THR_ADU,
-                  peakfinder="v4", lam=None):
+                  peakfinder="v4", lam=None, v4_gap=None):
     """From per-pixel lab coords (any layout of total size nseg*H*W) build what frame_q needs:
         X, Y : (nseg,H,W) transverse positions in METRES (psana coords are um)
         Zc   : the sample-detector distance, sign taken from psana's nominal Z, magnitude from zdist
@@ -257,10 +342,18 @@ def prep_geometry(Xf, Yf, Zf, shape, good, zdist, *, min_pix=PF_MIN_PIX, son_min
                             min_pix=min_pix, min_snr=pf8_min_snr, thr_snr=thr_low,
                             thr_adu=pf8_thr_adu),
                 nseg, H, pitch)
-    else:
+    elif peakfinder == "v4-stacked":
+        # ONE PeakFinderV4 over the stacked panels with masked gap rows: the per-panel peaks in one
+        # launch set. See _StackedFinderV4 for why the result is the same; `v4_gap` rows between panels
+        # (default 2*window_radius+1 = 9; >= 4 is sufficient for the default radius).
+        finders = _StackedFinderV4(PeakFinderV4, gmask_v4, gap=v4_gap, min_pix=min_pix, son_min=son_min,
+                                   thr_high=thr_high, thr_low=thr_low)
+    elif peakfinder == "v4":
         finders = _PanelFinders([
             PeakFinderV4(cp.asarray(gmask_v4[p]), dtype=cp.float32, min_pix=min_pix, son_min=son_min,
                          thr_high=thr_high, thr_low=thr_low) for p in range(nseg)])
+    else:
+        raise ValueError(f"peakfinder={peakfinder!r}: expected 'v4', 'v4-stacked', 'pf8' or 'pf8-panel'")
     return X, Y, Zc, kin, finders
 
 
@@ -282,8 +375,10 @@ def frame_q(frame, finders, X, Y, Zc, kin, lam, min_peaks, return_px=False):
     that need CrystFEL slab coordinates rather than psana's (nseg,H,W) get them from the identity the
     geometry loader enforces (n_cols == W): fs_slab = fs, ss_slab = seg*H + ss.
 
-    `finders` is a _PanelFinders or a _StackedFinder; both expose find_all(frame) -> (seg, ss, fs) in
-    panel-local coordinates, so the geometry lookup below is identical either way. Peak centroids are
+    `finders` is a _PanelFinders, a _StackedFinder or a _StackedFinderV4; all expose find_all(frame) ->
+    (seg, ss, fs) in panel-local coordinates, so the geometry lookup below is identical either way. With
+    a _StackedFinderV4, `frame` may be its own dense device view (a calibrator wrote into its buffer), in
+    which case nothing is copied. Peak centroids are
     rounded to the nearest pixel for that lookup; NaN rows (panel-gap pixels have NaN coords) are
     dropped. Returns shape (0,3) if under min_peaks."""
     _, H, W = X.shape
