@@ -13,6 +13,10 @@ Data: mfx101941027 r0451 (Jungfrau 16M, 32 x 512 x 1024, 35,328 events, 1.2 TB o
 | `experiments/xtc_bridge/test_gpu_calib_jungfrau.py` | plane derivation off psana; kernel vs a numpy twin of psana's arithmetic; `--psana N`: vs `det.raw.calib` on real frames |
 | `experiments/xtc_bridge/test_stacked_v4.py` | stacked vs per-panel peaks on synthetic frames (border, corner, seam-mirrored, masked-neighbour peaks; both CCL paths; gap 4 and 9) and a 16M timing |
 
+Scratch with every run's parts, logs and scripts: `hipar_dev/scratch/peaks-gpu/` (`runs/<tag>/`, `logs/`, `bench_scale.sh`,
+`bench_ab.sh`, `compare_parts.py`, `job_s*.sh`); the 12,000-event old-path reference for re-recording the baseline is
+`runs/old12k/r10_c1_j0`.
+
 hipar side (branch `ws/peaks-gpu`, `helpers/glint_peaks.py` + `glint_backend.py`): `hits.gpu_calib` (default on) selects raw
 segments -> pinned -> calibrator -> stacked finder; `hits.stacked_finder` can be set on its own for A/B; `hits.batch_size`
 (default 100) is the psana2 event-builder batch; `DataSource(detectors=[jungfrau, ebeamh])`. `gpu_calib: false` is the
@@ -117,7 +121,7 @@ below); "steady" is events / the longest per-rank window from first to last even
 | gpu, 12k, MPS, PS_EB_NODES 2 | 16 | 1 | 71.2 | | 29 GB | |
 | gpu, 6k, 2 jobs on 2 GPUs | 16 each | 2 | 65.7 each = **131 aggregate**, 4.5 GB/s read | | 27 GB each | |
 | gpu, 6k, 2 jobs on 2 GPUs | 32 each | 2 | OOM | | 40 GB | |
-| gpu, 6k, 4 jobs on 4 GPUs | 16-24 each | 4 | not run: a whole ampere node (4 GPUs) did not schedule on the preemptable QoS within the session (jobs 51801294, 51801800-series pending, est. start +4 h) | | | |
+| gpu, 6k, 4 jobs on 4 GPUs | 16-24 each | 4 | **not run**: a whole ampere node (4 GPUs, 1 node) did not schedule on `lcls:default` preemptable within the session (Slurm estimated start 3-5 h out); `scratch/peaks-gpu/job_s3.sh` / `job_s3b.sh` are ready to resubmit | | | |
 | gpu, batch_size 1000 (psana default), 3k events | 16 | 1 | 33.7 (3 ranks did 990 events each, 13 did 8-16) | | | |
 
 Per-rank steady state (medians, 8 bd ranks, MPS): read 23 ms (mean 37), segments->pinned + H2D 8, calib 0.3-0.5,
