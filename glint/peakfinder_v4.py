@@ -31,7 +31,21 @@ peakfinder9 (Gevorkov/CFEL). Authors of this GPU version: SLAC LCLS DRP team, wi
 import os
 import numpy as np
 
-__all__ = ["peakfinder_v4", "PeakFinderV4", "PerPanelFinder", "merge_panel_peaks"]
+__all__ = ["peakfinder_v4", "PeakFinderV4", "PerPanelFinder", "merge_panel_peaks", "ccl_capacity_for",
+           "CCL_LABELS_PER_PANEL"]
+
+# Label budget of the sync-free GPU CCL per detector panel. One panel of a Jungfrau (512 x 1024) never comes close
+# (a junk frame had 2,264 peaks); a finder over a stack of N panels needs N times it, or it drops components of a
+# busy frame in atomic (nondeterministic) order. ccl_capacity_for is the ONE place the capacity is derived from the
+# frame geometry; PeakFinderV4(ccl_capacity=...) overrides it (tests).
+CCL_LABELS_PER_PANEL = 65536
+
+
+def ccl_capacity_for(H, row_period=None):
+    """Label capacity of the sync-free CCL for an image of H rows that is a stack of panels of row_period rows
+    (None / 0: one panel): CCL_LABELS_PER_PANEL per panel."""
+    panels = max(1, int(H) // int(row_period)) if row_period else 1
+    return panels * CCL_LABELS_PER_PANEL
 
 
 def _xp(a):
@@ -286,13 +300,18 @@ class PeakFinderV4:
                                        `panel` = row // row_period, bit-identical to a finder run on that panel
                                        alone (see _reduce_kernel). Default None: `y` is the image row.
       ccl_capacity      [-]            labels available to the sync-free GPU CCL (GLINT_PF_CCL=1); components past
-                                       it are dropped and flagged. Default 65536; a stacked multi-panel finder
-                                       should pass nseg * 65536.
+                                       it are dropped and flagged (per frame: ccl_overflow_take(), last_overflow,
+                                       ccl_overflow_frames). Default None = ccl_capacity_for(H, row_period):
+                                       CCL_LABELS_PER_PANEL (65,536) per panel of the stack.
+      sort_output       [-]            return the peaks of a frame in (panel, y, x) lexicographic order, so two
+                                       finders / two calls give identical arrays, not only identical sets (the
+                                       GPU CCL numbers components in atomic order). Default: env GLINT_PF_SORT=1;
+                                       off otherwise, leaving every output byte as before.
     """
 
     def __init__(self, mask=None, *, shape=None, window_radius=4, thr_low=5.0, thr_high=8.0, son_min=8.0,
                  min_sig=0.0, local_max_radius=1, min_pix=1, max_pix=200, dtype=None,
-                 abs_thr=0.0, sig_floor=0.0, row_period=None, ccl_capacity=65536):
+                 abs_thr=0.0, sig_floor=0.0, row_period=None, ccl_capacity=None, sort_output=None):
         if mask is not None:
             xp = _xp(mask); good = mask.astype(bool)
         elif shape is not None:
@@ -315,10 +334,15 @@ class PeakFinderV4:
         # (mandatory for single-process A/B on the SAME finder + frame). C = fixed reduce capacity.
         self._use_ccl = os.environ.get("GLINT_PF_CCL") == "1"
         # Label capacity of the sync-free CCL. A component past it is DROPPED, in atomic (nondeterministic)
-        # order, and only the sticky overflow flag tells. 65,536 is plenty for one panel; a finder over a
-        # stack of N panels needs N times that to behave as N per-panel finders would (measured: a junk
-        # Jungfrau frame with 2,264 peaks lost two thirds of them, differently on every call, at 65,536).
-        self._ccl_C = int(ccl_capacity)
+        # order; the device flag tells, and is read and reset per frame (ccl_overflow_take) so the affected
+        # frames can be recorded. 65,536 is plenty for one panel; a finder over a stack of N panels needs N
+        # times that to behave as N per-panel finders would (measured: a junk Jungfrau frame with 2,264 peaks
+        # lost two thirds of them, differently on every call, at 65,536) -- derived from the frame geometry
+        # in ccl_capacity_for, in one place.
+        self._ccl_C = int(ccl_capacity) if ccl_capacity else ccl_capacity_for(self.H, self._rowmod)
+        self._sort = (os.environ.get("GLINT_PF_SORT") == "1") if sort_output is None else bool(sort_output)
+        self.last_overflow = False          # did the last find() (CCL path) run out of labels?
+        self.ccl_overflow_frames = 0        # how many find() calls did, since construction
         if xp is not np and self.dt == xp.float32:
             npix = self.H * self.W
             self._pfv4 = _pfv4_kernel(); self._blk = 256; self._grid = (npix + 255) // 256
@@ -338,7 +362,7 @@ class PeakFinderV4:
             self._ccl_par = xp.empty(npix, xp.int32)
             self._ccl_lab = xp.empty(npix, xp.int32)
             self._ccl_counter = xp.zeros(1, xp.int32)
-            self._ccl_overflow = xp.zeros(1, xp.int32)   # reset once here; read once at end of run
+            self._ccl_overflow = xp.zeros(1, xp.int32)   # set by ccl_claim; read and reset per frame (ccl_overflow_take)
         # Only the eager reduction gathers centroids through coordinate arrays; the fused kernel
         # derives them from the pixel index. Two float64 frames is 268 MB at 4096^2, so do not
         # allocate them where nothing reads them.
@@ -429,15 +453,13 @@ class PeakFinderV4:
             has_seed = hs
             son = mass / xp.sqrt(xp.clip(sumvar, 1e-12, None))
             sel = (has_seed > 0) & (npix >= p["min_pix"]) & (npix <= p["max_pix"]) & (son > p["son_min"])
-            out = {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
-                   "npix": npix[sel].astype(xp.int64)}
-            if self._rowmod:
-                out["panel"] = pan[sel]
-            return out
+            self.last_overflow = self.ccl_overflow_take()
+            return self._out(cx[sel], cy[sel], mass[sel], son[sel], npix[sel], pan[sel] if self._rowmod else None)
+        self.last_overflow = False
         lbl, n = ndi.label(grow)                                    # connected regions above the LOW threshold
         if n == 0:
             z = xp.zeros(0)
-            return {"x": z, "y": z, "intensity": z, "snr": z, "npix": z.astype(xp.int64)}
+            return self._out(z, z, z, z, z, z.astype(xp.int32) if self._rowmod else None)
         n = int(n)
         if self._fused_gpu:
             mass = xp.zeros(n, xp.float64); sumvar = xp.zeros(n, xp.float64)
@@ -467,11 +489,32 @@ class PeakFinderV4:
             has_seed = _scatter_max(xp, rows, seed.ravel()[pix].astype(xp.float64), n)  # HIGH-thresh hysteresis
         son = mass / xp.sqrt(xp.clip(sumvar, 1e-12, None))          # integrated peak SNR
         sel = (has_seed > 0) & (npix >= p["min_pix"]) & (npix <= p["max_pix"]) & (son > p["son_min"])
-        out = {"x": cx[sel], "y": cy[sel], "intensity": mass[sel], "snr": son[sel],
-               "npix": npix[sel].astype(xp.int64)}
-        if self._rowmod:
-            out["panel"] = pan[sel]
+        return self._out(cx[sel], cy[sel], mass[sel], son[sel], npix[sel], pan[sel] if self._rowmod else None)
+
+    def _out(self, x, y, mass, son, npix, pan):
+        """The find() result dict; `panel` present iff row_period was set (also when there are no peaks); sorted by
+        (panel, y, x) under sort_output."""
+        xp = self._xp
+        out = {"x": x, "y": y, "intensity": mass, "snr": son, "npix": npix.astype(xp.int64)}
+        if pan is not None:
+            out["panel"] = pan
+        if self._sort and len(x) > 1:
+            keys = (x, y) if pan is None else (x, y, pan)           # lexsort: the LAST key is primary
+            order = xp.lexsort(xp.stack(keys))
+            out = {k: v[order] for k, v in out.items()}
         return out
+
+    def ccl_overflow_take(self):
+        """Did the sync-free CCL run out of labels since the last call (a frame whose components past ccl_capacity
+        were dropped)? Reads the device flag and resets it, counting the frame in ccl_overflow_frames. One 4-byte
+        D2H per call; the caller already synchronises on the peak arrays. False on the CPU / ndimage paths."""
+        if not getattr(self, "_fused_gpu", False):
+            return False
+        hit = bool(int(self._ccl_overflow.get()[0]))
+        if hit:
+            self._ccl_overflow.fill(0)
+            self.ccl_overflow_frames += 1
+        return hit
 
     def find_stream(self, frames):
         """Batch of host frames with the H2D transfer hidden behind compute (pinned + double-buffer)."""

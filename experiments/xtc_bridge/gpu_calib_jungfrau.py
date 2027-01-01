@@ -204,14 +204,16 @@ class JungfrauGpuCalibrator:
         return True
 
     def upload(self, raw=None):
-        """H2D. raw: None (use `host`), a (nseg, H, W) uint16 host array, or a device uint16 array."""
+        """H2D. raw: None (use `host`), a (nseg, H, W) uint16 host array, or a device uint16 array. The device
+        input is always copied into the calibrator's own buffer: an earlier version kept a reference to a
+        C-contiguous caller array, so the caller overwriting it before run() changed the calibration input."""
         cp = self.cp
         if raw is None:
             self._draw.set(self.host)
         elif isinstance(raw, cp.ndarray):
             if raw.dtype != cp.uint16 or raw.shape != self.shape:
                 raise ValueError(f"raw must be {self.shape} uint16, got {raw.shape} {raw.dtype}")
-            self._draw = cp.ascontiguousarray(raw)
+            self._draw[...] = raw
         else:
             raw = np.asarray(raw)
             if raw.dtype != np.uint16 or raw.shape != self.shape:
@@ -231,6 +233,16 @@ class JungfrauGpuCalibrator:
         """upload(raw) then run(): det.raw.calib(evt)'s array, on the device."""
         self.upload(raw)
         return self.run()
+
+
+def frozen_unmasked(raw, good):
+    """Diagnostic: how many pixels of a raw frame read the frozen gain pattern (bits 10: the gain switch froze
+    or the readout is invalid) while `good` (the peak finder's usable-pixel mask, e.g. pixel_status == 0) keeps
+    them. psana and the kernel calibrate such a pixel as (raw & 0x3fff) * mask with pedestal 0 and factor 1, i.e.
+    2,000-4,000 "keV": a guaranteed spurious local maximum for the peak finder unless pixel_status masks it.
+    raw (nseg, H, W) uint16, good (nseg, H, W) bool -> int."""
+    raw = np.asarray(raw)
+    return int(np.count_nonzero(((raw >> BSH) == FROZEN) & np.asarray(good, bool)))
 
 
 def calib_reference(raw, poff, gfac, maskf):

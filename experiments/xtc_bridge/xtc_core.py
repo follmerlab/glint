@@ -229,13 +229,16 @@ class _StackedFinderV4:
             gs[p * pitch:p * pitch + H] = good[p]
         # row_period=pitch: the reduce kernel accumulates PANEL-LOCAL rows and reports the panel, so the
         # centroid row is the per-panel finder's to the last bit (see peakfinder_v4._reduce_kernel).
-        # ccl_capacity: the sync-free CCL drops components past its label capacity, in atomic order. The
-        # per-panel arrangement had 65,536 labels PER PANEL; one finder over nseg panels needs nseg times
-        # that or a junk frame with thousands of components loses peaks nondeterministically (seen on 2 of
-        # 2,000 real frames: 1,475 and 2,264 peaks per panel-finder, 459 and 692 stacked, different each call).
-        self.finder = PeakFinderV4(cp.asarray(gs), dtype=cp.float32, row_period=pitch,
-                                   ccl_capacity=nseg * 65536, **kw)
+        # The sync-free CCL drops components past its label capacity, in atomic order. The per-panel
+        # arrangement had 65,536 labels PER PANEL; one finder over nseg panels needs nseg times that or a
+        # junk frame with thousands of components loses peaks nondeterministically (seen on 2 of 2,000 real
+        # frames: 1,475 and 2,264 peaks per panel-finder, 459 and 692 stacked, different each call). The
+        # finder derives nseg * 65,536 from (H, row_period) itself (peakfinder_v4.ccl_capacity_for); an
+        # overflow is read per frame in find_all and counted, so the affected events can be recorded.
+        self.finder = PeakFinderV4(cp.asarray(gs), dtype=cp.float32, row_period=pitch, **kw)
         self.nseg, self.H, self.W, self.gap, self.pitch = nseg, H, W, gap, pitch
+        self.last_overflow = False
+        self.overflow_frames = 0
         self.buf = cp.zeros((nseg * pitch, W), cp.float32)
         self.frame = self.buf.reshape(nseg, pitch, W)[:, :H]
         self._own = (self.frame.data.ptr, self.frame.shape, self.frame.strides)
@@ -250,6 +253,9 @@ class _StackedFinderV4:
         if not self.is_own(frame):
             self.frame[...] = cp.asarray(frame, cp.float32)     # panel rows only; gaps stay 0 / masked
         pk = self.finder.find(self.buf)
+        self.last_overflow = bool(self.finder.last_overflow)   # this frame lost components past the label capacity
+        if self.last_overflow:
+            self.overflow_frames += 1
         x = cp.asnumpy(pk["x"]); ss = cp.asnumpy(pk["y"])     # y is already the panel-local row
         if not x.size:
             return None
@@ -257,10 +263,9 @@ class _StackedFinderV4:
         return seg, ss, x
 
     def ccl_overflow(self):
-        """Sticky 0/1 flag: did the sync-free CCL ever run out of labels (nseg * 65,536 here, the
-        per-panel finders' total)? Read ONCE at the end of a run, as peakfinder_v4 intends."""
-        f = self.finder
-        return int(f._ccl_overflow.get()[0]) if getattr(f, "_fused_gpu", False) else 0
+        """0/1: did the sync-free CCL ever run out of labels (nseg * 65,536 here, the per-panel finders'
+        total) on any frame so far? Per frame: last_overflow after find_all, overflow_frames the count."""
+        return int(self.overflow_frames > 0)
 
 
 def prep_geometry(Xf, Yf, Zf, shape, good, zdist, *, min_pix=PF_MIN_PIX, son_min=PF_SON_MIN,
